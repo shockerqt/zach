@@ -28,6 +28,153 @@ pub const ALLOWED_ENV_KEYS: &[&str] = &[
 pub const GEMINI_WORKER_CLI_SCRIPT: &str =
     "/home/ubuntu/workspace/agent-tooling/plugins/gemini-worker/scripts/worker.mjs";
 
+pub(crate) const BOUND_APPROVED_PLAN_PREFIX: &str = "bound-approved-plan-";
+pub(crate) const PLAN_HANDOFF_FILE: &str = "plan-handoff.md";
+pub(crate) const PLAN_HANDOFF_PATH_MARKER: &str = "{{ZACH_PLAN_HANDOFF_PATH}}";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHandoff {
+    pub(crate) source: PathBuf,
+    pub(crate) source_attempt: String,
+    pub(crate) sha256: String,
+    pub(crate) role: PlanRole,
+    pub(crate) plan_base_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlanRole {
+    Candidate,
+    Approved,
+}
+
+impl PlanHandoff {
+    pub(crate) fn new(
+        task: &TaskRecord,
+        source: &std::path::Path,
+        role: PlanRole,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        let source_attempt = plan_source_attempt(task, source, role)?;
+        Ok(Self {
+            source: source.to_path_buf(),
+            source_attempt: source_attempt.to_owned(),
+            sha256: crate::sha256_hex(bytes),
+            role,
+            plan_base_sha: task.plan_base_sha.clone(),
+        })
+    }
+
+    pub(crate) fn verify_approval(
+        &self,
+        task: &TaskRecord,
+        executor: &dyn StageExecutor,
+    ) -> Result<(), String> {
+        // Artifacts from older versions had no review receipt. Newly approved
+        // plans use a distinct name and always require their original receipt.
+        if self.role != PlanRole::Approved
+            || !self
+                .source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name == format!(
+                        "{}-{BOUND_APPROVED_PLAN_PREFIX}{}.md",
+                        task.task_id, self.source_attempt
+                    )
+                })
+        {
+            return Ok(());
+        }
+        let raw = executor.read_plan_review(task, &self.source_attempt)?;
+        let record: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid plan review receipt: {e}"))?;
+        let candidate_prefix = format!("{}-plan-", task.task_id.to_ascii_lowercase());
+        if record["schema_version"] != 1
+            || record["task_id"] != task.task_id
+            || record["review_attempt_id"] != self.source_attempt
+            || record["review"]["verdict"] != "APPROVED"
+            || record["candidate_sha256"] != self.sha256
+            || record["plan_base_sha"].as_str() != self.plan_base_sha.as_deref()
+            || !record["plan_attempt_id"].as_str().is_some_and(|id| {
+                id.starts_with(&candidate_prefix)
+                    && !id.starts_with(&format!("{candidate_prefix}review-"))
+                    && validate_attempt_id(id).is_ok()
+            })
+        {
+            return Err("approved plan does not match its review receipt".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prompt_reference(&self) -> String {
+        format!(
+            "Read the complete plan at `{PLAN_HANDOFF_PATH_MARKER}` before proceeding (SHA-256 `{}`). Use `plan` for citations into this file.",
+            self.sha256
+        )
+    }
+
+    pub(crate) fn verify(
+        &self,
+        task: &TaskRecord,
+        stage: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let (role, selected) = match stage {
+            "plan-review" => (
+                PlanRole::Candidate,
+                &task.memory.candidate_plan_artifact_path,
+            ),
+            "impl" | "pr-review" => (PlanRole::Approved, &task.memory.approved_plan_artifact_path),
+            _ => return Err("this stage cannot receive a plan handoff".to_owned()),
+        };
+        if role != self.role
+            || self.plan_base_sha != task.plan_base_sha
+            || selected.as_deref().map(std::path::Path::new) != Some(self.source.as_path())
+            || plan_source_attempt(task, &self.source, role)? != self.source_attempt
+            || crate::sha256_hex(bytes) != self.sha256
+        {
+            return Err("plan handoff does not match the selected artifact".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn plan_source_attempt<'a>(
+    task: &TaskRecord,
+    source: &'a std::path::Path,
+    role: PlanRole,
+) -> Result<&'a str, String> {
+    validate_attempt_id(&task.task_id)?;
+    let prefix = format!("{}-", task.task_id);
+    let id = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(&prefix))
+        .and_then(|name| name.strip_suffix(".md"))
+        .ok_or("plan handoff artifact does not belong to this task")?;
+    let task_prefix = task.task_id.to_ascii_lowercase();
+    let candidate_prefix = format!("{task_prefix}-plan-");
+    let review_prefix = format!("{task_prefix}-plan-review-");
+    let attempt = match role {
+        PlanRole::Candidate
+            if id.starts_with(&candidate_prefix) && !id.starts_with(&review_prefix) =>
+        {
+            id
+        }
+        PlanRole::Approved => id
+            .strip_prefix(BOUND_APPROVED_PLAN_PREFIX)
+            .or_else(|| id.strip_prefix("approved-plan-"))
+            .or_else(|| id.strip_suffix("-approved"))
+            .filter(|id| id.starts_with(&review_prefix))
+            .ok_or("plan handoff artifact is not an approved plan")?,
+        PlanRole::Candidate => {
+            return Err("plan handoff artifact is not a candidate plan".to_owned());
+        }
+    };
+    validate_attempt_id(attempt)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageCommandSpec {
     #[serde(default)]
@@ -47,6 +194,8 @@ pub struct StageCommandSpec {
     pub stdin_payload: String,
     #[serde(default)]
     pub output_schema_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_handoff: Option<PlanHandoff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -403,6 +552,19 @@ pub trait StageExecutor {
         Err("plan artifact reading is unsupported by this executor".to_owned())
     }
 
+    fn persist_plan_review(
+        &mut self,
+        _task: &TaskRecord,
+        _attempt_id: &str,
+        _json: &str,
+    ) -> Result<(), String> {
+        Err("plan review artifact persistence is unsupported by this executor".to_owned())
+    }
+
+    fn read_plan_review(&self, _task: &TaskRecord, _attempt_id: &str) -> Result<String, String> {
+        Err("plan review artifact reading is unsupported by this executor".to_owned())
+    }
+
     fn publish_plan_stage(
         &mut self,
         _task: &TaskRecord,
@@ -639,6 +801,7 @@ pub fn build_systemd_stage_command_with_env(
         prompt: prompt.to_owned(),
         stdin_payload,
         output_schema_json,
+        plan_handoff: None,
     })
 }
 
@@ -1063,6 +1226,132 @@ pub(crate) fn write_secure_file(path: &std::path::Path, bytes: &[u8]) -> Result<
     Ok(())
 }
 
+fn read_private_artifact(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    isolation::reject_symlink_components(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| path_io_err("opening private artifact", path, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| path_io_err("checking private artifact", path, e))?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err("unsafe private artifact type, ownership or permissions".into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| path_io_err("reading private artifact", path, e))?;
+    Ok(bytes)
+}
+
+fn write_immutable_artifact(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or("artifact has no parent directory")?;
+    isolation::reject_symlink_components(parent)?;
+    let temp = parent.join(format!(
+        ".artifact-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|e| path_io_err("creating private artifact", &temp, e))?;
+    let result = (|| {
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| path_io_err("writing private artifact", &temp, e))?;
+        match std::fs::hard_link(&temp, path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if read_private_artifact(path)? != bytes {
+                    return Err(format!("conflicting immutable artifact {}", path.display()));
+                }
+            }
+            Err(e) => return Err(path_io_err("publishing private artifact", path, e)),
+        }
+        Ok(())
+    })();
+    drop(file);
+    let cleared = std::fs::remove_file(&temp)
+        .map_err(|e| path_io_err("removing temporary artifact", &temp, e));
+    result.and(cleared)?;
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| path_io_err("flushing private artifact directory", parent, e))
+}
+
+fn attach_plan_handoff(
+    state: &std::path::Path,
+    dir: &std::path::Path,
+    task: &TaskRecord,
+    route: &StageRoute,
+    spec: &mut StageCommandSpec,
+) -> Result<Option<PathBuf>, String> {
+    let Some(handoff) = &spec.plan_handoff else {
+        return Ok(None);
+    };
+    let executor = SystemdStageExecutor::with_state_dir(state);
+    let source = executor.read_plan_artifact(&handoff.source)?;
+    handoff.verify(task, &route.stage, source.as_bytes())?;
+    handoff.verify_approval(task, &executor)?;
+    let path = dir.join(PLAN_HANDOFF_FILE);
+    let path_str = path
+        .to_str()
+        .ok_or("plan handoff path must be valid UTF-8")?;
+    // Keep the actual prompt bounded even with a custom daemon state path.
+    let prompt = spec.prompt.replace(PLAN_HANDOFF_PATH_MARKER, path_str);
+    if !spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER)
+        || prompt.encode_utf16().count() > crate::v2::pipeline::MAX_WORKER_PROMPT_CHARS
+    {
+        return Err("plan handoff prompt reference missing or exceeds its budget".into());
+    }
+    write_immutable_artifact(&path, source.as_bytes())?;
+    let (_, stdin_payload) = worker_driver(route.family).build_worker_invocation(
+        task,
+        route,
+        &spec.worktree_path,
+        &prompt,
+    )?;
+    spec.prompt = prompt;
+    spec.stdin_payload = stdin_payload;
+    Ok(Some(path))
+}
+
+pub(crate) fn verified_plan_handoff(
+    state: &std::path::Path,
+    task: &TaskRecord,
+    attempt_id: &str,
+    stage: &str,
+) -> Result<(PlanHandoff, String), String> {
+    let manifest = read_attempt_manifest(state, attempt_id)?;
+    if manifest.task_id != task.task_id || manifest.route.stage != stage {
+        return Err("plan handoff manifest does not match the attempt".into());
+    }
+    let handoff = manifest
+        .spec
+        .plan_handoff
+        .ok_or("attempt has no plan handoff")?;
+    let bytes = read_private_artifact(&manifest.attempt_dir.join(PLAN_HANDOFF_FILE))?;
+    handoff.verify(task, stage, &bytes)?;
+    let executor = SystemdStageExecutor::with_state_dir(state);
+    let source = executor.read_plan_artifact(&handoff.source)?;
+    handoff.verify(task, stage, source.as_bytes())?;
+    handoff.verify_approval(task, &executor)?;
+    let snapshot = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    Ok((handoff, snapshot))
+}
+
 fn path_io_err(op: &str, path: &std::path::Path, err: impl std::fmt::Display) -> String {
     format!("{op} {}: {err}", path.display())
 }
@@ -1323,22 +1612,44 @@ impl StageExecutor for SystemdStageExecutor {
         ensure_secure_dir(&self.state_dir)?;
         let dir = ensure_secure_dir(&self.state_dir.join("plans"))?;
         let path = dir.join(format!("{}-{}.md", task.task_id, artifact_id));
-        write_secure_file(&path, markdown.as_bytes())?;
+        write_immutable_artifact(&path, markdown.as_bytes())?;
         Ok(path)
     }
 
     fn read_plan_artifact(&self, path: &std::path::Path) -> Result<String, String> {
-        let dir = self.state_dir.join("plans");
-        if path.parent() != Some(dir.as_path()) {
+        isolation::reject_symlink_components(path)?;
+        let dir = ensure_secure_dir(&self.state_dir.join("plans"))?;
+        let parent = path.parent().ok_or("missing plan artifact parent")?;
+        if std::fs::canonicalize(parent).map_err(|e| e.to_string())?
+            != std::fs::canonicalize(&dir).map_err(|e| e.to_string())?
+        {
             return Err("plan artifact is outside plans directory".to_owned());
         }
+        String::from_utf8(read_private_artifact(path)?).map_err(|e| e.to_string())
+    }
+
+    fn persist_plan_review(
+        &mut self,
+        task: &TaskRecord,
+        attempt_id: &str,
+        json: &str,
+    ) -> Result<(), String> {
+        validate_attempt_id(&task.task_id)?;
+        validate_attempt_id(attempt_id)?;
         ensure_secure_dir(&self.state_dir)?;
-        ensure_secure_dir(&dir)?;
-        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err("refusing non-file or symlink plan artifact".to_owned());
-        }
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
+        let dir = ensure_secure_dir(&self.state_dir.join("plans"))?;
+        let path = dir.join(format!("{}-{attempt_id}.review.json", task.task_id));
+        write_immutable_artifact(&path, json.as_bytes())
+    }
+
+    fn read_plan_review(&self, task: &TaskRecord, attempt_id: &str) -> Result<String, String> {
+        validate_attempt_id(&task.task_id)?;
+        validate_attempt_id(attempt_id)?;
+        let path = self
+            .state_dir
+            .join("plans")
+            .join(format!("{}-{attempt_id}.review.json", task.task_id));
+        String::from_utf8(read_private_artifact(&path)?).map_err(|e| e.to_string())
     }
 
     fn publish_plan_stage(
@@ -1392,6 +1703,8 @@ impl StageExecutor for SystemdStageExecutor {
         let attempts_root = ensure_secure_dir(&self.state_dir.join("attempts"))?;
         let attempt_dir = ensure_secure_dir(&attempts_root.join(valid_attempt_id))?;
 
+        let mut spec = spec.clone();
+        let plan_file = attach_plan_handoff(&self.state_dir, &attempt_dir, task, route, &mut spec)?;
         write_secure_file(&attempt_dir.join("prompt.md"), spec.prompt.as_bytes())?;
         let (_, bootstrap_meta) =
             crate::v2::pipeline::resolve_stage_bootstrap(task, &route.stage, &spec.worktree_path);
@@ -1401,7 +1714,7 @@ impl StageExecutor for SystemdStageExecutor {
 
         let driver = worker_driver(route.family);
         let mut effective_args = spec.args.clone();
-        let mut readonly_files = Vec::new();
+        let mut readonly_files: Vec<_> = plan_file.into_iter().collect();
         if let Some(ref schema_json) = spec.output_schema_json {
             let schema_path = attempt_dir.join("review-schema.json");
             write_secure_file(&schema_path, schema_json.as_bytes())?;
@@ -2790,6 +3103,7 @@ pub(crate) fn restore_suspended_impl_snapshot(
 
 pub struct MockStageExecutor {
     pub plan_artifacts: BTreeMap<PathBuf, String>,
+    pub plan_review_artifacts: BTreeMap<String, String>,
     pub published_plans: Vec<(PathBuf, String)>,
     pub publish_plan_error: Option<String>,
     pub staged_results: Vec<StageExecutionResult>,
@@ -2810,6 +3124,7 @@ impl Default for MockStageExecutor {
     fn default() -> Self {
         Self {
             plan_artifacts: BTreeMap::new(),
+            plan_review_artifacts: BTreeMap::new(),
             published_plans: Vec::new(),
             publish_plan_error: None,
             staged_results: Vec::new(),
@@ -2846,6 +3161,24 @@ impl StageExecutor for MockStageExecutor {
             .get(path)
             .cloned()
             .ok_or_else(|| "missing mock plan artifact".to_owned())
+    }
+
+    fn persist_plan_review(
+        &mut self,
+        _task: &TaskRecord,
+        attempt_id: &str,
+        json: &str,
+    ) -> Result<(), String> {
+        self.plan_review_artifacts
+            .insert(attempt_id.to_owned(), json.to_owned());
+        Ok(())
+    }
+
+    fn read_plan_review(&self, _task: &TaskRecord, attempt_id: &str) -> Result<String, String> {
+        self.plan_review_artifacts
+            .get(attempt_id)
+            .cloned()
+            .ok_or_else(|| "missing mock plan review artifact".to_owned())
     }
 
     fn publish_plan_stage(
@@ -3212,6 +3545,7 @@ fn prepare_detached_launch_in_dir(
         }
     }
     let sha_before = git_head_sha(&spec.worktree_path).ok_or("cannot resolve sha_before")?;
+    let plan_file = attach_plan_handoff(state, dir, task, route, &mut spec)?;
     write_secure_file(&dir.join("prompt.md"), spec.prompt.as_bytes())?;
     let (_, bootstrap_meta) =
         crate::v2::pipeline::resolve_stage_bootstrap(task, &route.stage, &spec.worktree_path);
@@ -3234,6 +3568,7 @@ fn prepare_detached_launch_in_dir(
         Some(route.family),
         spec.network,
     )?;
+    resources.layout.readonly_files.extend(plan_file);
     if let Some(schema) = &spec.output_schema_json {
         let path = dir.join("review-schema.json");
         write_secure_file(&path, schema.as_bytes())?;
@@ -3356,6 +3691,7 @@ pub fn read_attempt_manifest(
 ) -> Result<AttemptManifest, String> {
     validate_attempt_id(attempt_id)?;
     let attempt_path = state_dir.join("attempts").join(attempt_id);
+    isolation::reject_symlink_components(&attempt_path)?;
     let dir = std::fs::canonicalize(&attempt_path)
         .map_err(|e| path_io_err("canonicalizing attempt dir", &attempt_path, e))?;
     isolation::reject_symlink_components(&dir)?;
@@ -4183,6 +4519,140 @@ other-user-unit.service loaded active running
         symlink(temp.path().join("state/plans"), other.path().join("plans")).unwrap();
         let mut exec = fixture_executor(other.path());
         assert!(exec.persist_plan_artifact(&task, "other", "bad").is_err());
+    }
+
+    #[test]
+    fn stage_input_resolves_a_saturated_plan_reference_for_both_harnesses() {
+        let temp = TempTestDir::new("plan-handoff-harness");
+        let mut executor = fixture_executor(temp.path());
+        let mut task = sample_task();
+        task.context_pack.acceptance_criteria = vec![crate::v2::store::AcceptanceCriterionSpec {
+            id: "AC-1".into(),
+            description: "large context é🦀 ".repeat(3000),
+        }];
+        let plan = format!("{}\nlate plan instruction\n", "plan é🦀 ".repeat(4000));
+        let path = executor
+            .persist_plan_artifact(&task, "zach-005-plan-1", &plan)
+            .unwrap();
+        task.memory.candidate_plan_artifact_path = Some(path.to_string_lossy().into_owned());
+        let handoff = PlanHandoff::new(&task, &path, PlanRole::Candidate, plan.as_bytes()).unwrap();
+        let prompt = crate::v2::pipeline::build_plan_review_prompt(
+            &task,
+            task.worktree_path.as_deref().unwrap(),
+            &handoff.prompt_reference(),
+        );
+        assert!(prompt.encode_utf16().count() > 16_000);
+        assert!(!prompt.contains("late plan instruction"));
+        let attempts = ensure_secure_dir(&temp.path().join("attempts")).unwrap();
+        for family in [ModelFamily::OpenAiSol, ModelFamily::GeminiAgy] {
+            let mut route = codex_test_route("plan-review");
+            route.family = family;
+            let dir = ensure_secure_dir(&attempts.join(family.as_str())).unwrap();
+            let mut spec =
+                build_systemd_stage_command(&task, family.as_str(), &route, &prompt).unwrap();
+            spec.plan_handoff = Some(handoff.clone());
+            let path = attach_plan_handoff(temp.path(), &dir, &task, &route, &mut spec)
+                .unwrap()
+                .unwrap();
+            assert!(
+                spec.prompt.encode_utf16().count() <= crate::v2::pipeline::MAX_WORKER_PROMPT_CHARS
+            );
+            assert!(
+                spec.prompt.contains(path.to_str().unwrap())
+                    && spec.prompt.contains(&handoff.sha256)
+            );
+            assert!(!spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), plan);
+            match family {
+                ModelFamily::OpenAiSol => assert_eq!(spec.stdin_payload, spec.prompt),
+                ModelFamily::GeminiAgy => {
+                    let input: serde_json::Value =
+                        serde_json::from_str(&spec.stdin_payload).unwrap();
+                    assert_eq!(input["task"], spec.prompt);
+                    assert_eq!(input["workspace_paths"][0], spec.worktree_path);
+                    assert_eq!(input["workspace_paths"].as_array().unwrap().len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_history_is_immutable_and_survives_attempt_pruning() {
+        let temp = TempTestDir::new("plan-audit-prune");
+        let mut executor = fixture_executor(temp.path());
+        let mut task = sample_task();
+        task.plan_base_sha = Some("base-sha".into());
+        let attempts = ensure_secure_dir(&temp.path().join("attempts")).unwrap();
+        let prefix = task.task_id.to_ascii_lowercase();
+        let mut receipts = Vec::new();
+        for (version, verdict) in [(1, "CHANGES_REQUESTED"), (2, "APPROVED")] {
+            let plan_id = format!("{prefix}-plan-{version}");
+            let review_id = format!("{prefix}-plan-review-{version}");
+            let plan = format!("revision {version} é🦀");
+            let path = executor
+                .persist_plan_artifact(&task, &plan_id, &plan)
+                .unwrap();
+            let sha = crate::sha256_hex(plan.as_bytes());
+            let receipt = serde_json::json!({
+                "schema_version": 1,
+                "task_id": task.task_id,
+                "review_attempt_id": review_id,
+                "plan_attempt_id": plan_id,
+                "plan_base_sha": task.plan_base_sha,
+                "candidate_sha256": sha,
+                "review": {"verdict": verdict},
+            });
+            let raw = receipt.to_string();
+            for id in [&plan_id, &review_id] {
+                ensure_secure_dir(&attempts.join(id)).unwrap();
+            }
+            executor
+                .persist_plan_review(&task, &review_id, &raw)
+                .unwrap();
+            executor
+                .persist_plan_review(&task, &review_id, &raw)
+                .unwrap();
+            assert!(
+                executor
+                    .persist_plan_review(&task, &review_id, "conflict")
+                    .is_err()
+            );
+            executor
+                .persist_plan_artifact(&task, &plan_id, &plan)
+                .unwrap();
+            assert!(
+                executor
+                    .persist_plan_artifact(&task, &plan_id, "conflict")
+                    .is_err()
+            );
+            receipts.push((path, receipt, review_id));
+        }
+        use std::time::{Duration, SystemTime};
+        assert_eq!(
+            prune_old_attempts_at(
+                temp.path(),
+                Duration::ZERO,
+                SystemTime::now() + Duration::from_secs(2),
+                &BTreeSet::new(),
+            )
+            .unwrap(),
+            4
+        );
+        for (path, expected, review_id) in receipts {
+            let receipt: serde_json::Value =
+                serde_json::from_str(&executor.read_plan_review(&task, &review_id).unwrap())
+                    .unwrap();
+            assert_eq!(receipt, expected);
+            let plan = executor.read_plan_artifact(&path).unwrap();
+            assert_eq!(
+                receipt["candidate_sha256"],
+                crate::sha256_hex(plan.as_bytes())
+            );
+            let mut other = task.clone();
+            other.task_id = "OTHER-1".into();
+            assert!(executor.read_plan_review(&other, &review_id).is_err());
+            assert!(PlanHandoff::new(&other, &path, PlanRole::Candidate, plan.as_bytes()).is_err());
+        }
     }
 
     #[test]
@@ -5228,10 +5698,26 @@ Binary files /dev/null and b/assets/logo.bin differ
                 .to_string_lossy()
                 .into_owned(),
         )]);
-        let spec =
-            build_systemd_stage_command_with_env(&task, "relative-io", &route, "prompt", &env)
-                .unwrap();
         assert!(!root.join("state").exists());
+        let mut executor = fixture_executor(&root.join("state"));
+        let plan = format!("{}\nlate plan instruction\n", "plan é🦀 ".repeat(4_000));
+        let review_attempt = format!("{}-plan-review-1", task.task_id.to_ascii_lowercase());
+        let plan_path = executor
+            .persist_plan_artifact(&task, &format!("{review_attempt}-approved"), &plan)
+            .unwrap();
+        assert!(plan_path.is_relative());
+        task.memory.approved_plan_artifact_path = Some(plan_path.to_string_lossy().into_owned());
+        let handoff =
+            PlanHandoff::new(&task, &plan_path, PlanRole::Approved, plan.as_bytes()).unwrap();
+        let mut spec = build_systemd_stage_command_with_env(
+            &task,
+            "relative-io",
+            &route,
+            &handoff.prompt_reference(),
+            &env,
+        )
+        .unwrap();
+        spec.plan_handoff = Some(handoff.clone());
         let PreparedLaunch {
             manifest,
             resources,
@@ -5264,6 +5750,30 @@ Binary files /dev/null and b/assets/logo.bin differ
                 .args
                 .windows(3)
                 .any(|args| args == ["--ro-bind", schema.as_str(), schema.as_str()])
+        );
+        let artifact = manifest.attempt_dir.join(PLAN_HANDOFF_FILE);
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), plan);
+        let path = artifact.to_str().unwrap();
+        assert!(
+            manifest
+                .spec
+                .args
+                .windows(3)
+                .any(|args| args == ["--ro-bind", path, path])
+        );
+        let stdin = std::fs::read_to_string(manifest.attempt_dir.join("stdin")).unwrap();
+        assert!(stdin.contains(path) && stdin.contains(&handoff.sha256));
+        assert!(!stdin.contains("late plan instruction"));
+        assert_eq!(manifest.spec.plan_handoff, Some(handoff));
+        assert_eq!(
+            verified_plan_handoff(&root.join("state"), &task, "relative-io", "pr-review")
+                .unwrap()
+                .1,
+            plan
+        );
+        std::fs::write(artifact, "tampered after launch").unwrap();
+        assert!(
+            verified_plan_handoff(&root.join("state"), &task, "relative-io", "pr-review").is_err()
         );
         resources.cleanup_after_stop().unwrap();
         std::fs::remove_dir_all(root).unwrap();
