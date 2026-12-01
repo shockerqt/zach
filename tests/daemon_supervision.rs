@@ -95,6 +95,7 @@ fn manifest(root: &Path, id: &str, worker: Vec<String>, network: NetworkPolicy) 
         prompt: String::new(),
         stdin_payload: String::new(),
         output_schema_json: None,
+        plan_handoff: None,
     };
     let m = AttemptManifest {
         mount_layout_version: 1,

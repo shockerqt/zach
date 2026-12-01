@@ -1196,6 +1196,11 @@ fn doctor_impl(worktree: Option<&Path>) -> Result<Vec<ProbeResult>, String> {
             let artifact = attempt.join("schema.json");
             write_secure_file(&artifact, b"{}")?;
             prepared.layout.readonly_files.push(artifact.clone());
+            let plan = attempt.join("plan-handoff.md");
+            write_secure_file(&plan, b"synthetic plan handoff")?;
+            prepared.layout.readonly_files.push(plan.clone());
+            let other_attempt_file = attempt.join("unmounted-sibling");
+            write_secure_file(&other_attempt_file, b"synthetic neighboring artifact")?;
             let mut hidden: Vec<PathBuf> = [
                 ".config/gh/hosts.yml",
                 ".ssh",
@@ -1208,6 +1213,7 @@ fn doctor_impl(worktree: Option<&Path>) -> Result<Vec<ProbeResult>, String> {
             .map(|p| home.join(p))
             .into();
             hidden.push(host_sentinel.clone());
+            hidden.push(other_attempt_file);
             let dotgit = tree.join(".git");
             let git_write = if dotgit.is_file() {
                 dotgit.clone()
@@ -1222,6 +1228,7 @@ try: secret=pathlib.Path({secret}).read_bytes()
 except PermissionError: secret=b''
 assert secret==b'', 'synthetic secret exposed'
 assert pathlib.Path({artifact}).read_bytes()==b'{{}}', 'schema unavailable'
+assert pathlib.Path({plan}).read_bytes()==b'synthetic plan handoff', 'plan unavailable'
 def denied(p):
  try:
   with open(p,'ab') as f: f.write(b'x')
@@ -1231,6 +1238,7 @@ denied({outside})
 denied({git_write})
 denied({primary_git})
 denied({artifact})
+denied({plan})
 p={write_target}
 if {writable}: pathlib.Path(p).write_text('ok')
 else: denied(p)
@@ -1238,11 +1246,12 @@ for host,port in [('127.0.0.1',{port}),('1.1.1.1',443)]:
  try: s=socket.create_connection((host,port),0.5)
  except OSError: continue
  s.close(); raise AssertionError('raw TCP escaped network namespace')
-print('filesystem, schema, and offline network containment verified')
+print('filesystem, exact artifacts, and offline network containment verified')
 "#,
                 hidden = serde_json::to_string(&hidden).map_err(|e| e.to_string())?,
                 secret = serde_json::to_string(&tree.join(".env")).unwrap(),
                 artifact = serde_json::to_string(&artifact).unwrap(),
+                plan = serde_json::to_string(&plan).unwrap(),
                 outside = "'/usr/local/zach-isolation-probe'",
                 git_write = serde_json::to_string(&git_write).unwrap(),
                 primary_git = serde_json::to_string(&primary.join(".git/zach-probe")).unwrap(),
@@ -1643,10 +1652,11 @@ mod tests {
     }
 
     #[test]
-    fn argv_exact_schema_mount_survives_tmp_and_home_masks_without_attempt_exposure() {
+    fn argv_exact_artifact_mount_survives_tmp_and_home_masks_without_attempt_exposure() {
         for path in [
             "/tmp/review-schema.json",
             "/home/ubuntu/.local/state/zach/attempts/a/review-schema.json",
+            "/home/ubuntu/.local/state/zach/attempts/a/plan-handoff.md",
         ] {
             let mut layout =
                 SandboxLayout::declared(Path::new("/home/ubuntu"), Path::new("/repo"), false);
@@ -1672,6 +1682,18 @@ mod tests {
                 "--ro-bind",
                 Path::new("/home/ubuntu/.local/state/zach"),
                 Path::new("/home/ubuntu/.local/state/zach")
+            ));
+            let parent = Path::new(path).parent().unwrap();
+            let sibling = parent.join("unmounted-sibling");
+            for flag in ["--bind", "--ro-bind"] {
+                assert!(!contains_bind(&args, flag, parent, parent));
+                assert!(!contains_bind(&args, flag, &sibling, &sibling));
+            }
+            assert!(!contains_bind(
+                &args,
+                "--bind",
+                Path::new(path),
+                Path::new(path)
             ));
             let mask = args
                 .windows(2)

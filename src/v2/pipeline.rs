@@ -6,10 +6,11 @@ use crate::v2::router::{
     is_no_cross_family_reviewer_error, resolve_stage_route,
 };
 use crate::v2::runner::{
-    MAX_RECENT_ATTEMPT_BYTES, MAX_SUMMARY_BYTES, ReviewedDiffContext, StageExecutionResult,
-    StageExecutor, SystemdStageExecutor, build_clean_env_from_process, build_systemd_stage_command,
-    build_systemd_stage_command_with_env, check_token_budget, normalize_cited_diff_path,
-    truncate_utf8_bytes,
+    BOUND_APPROVED_PLAN_PREFIX, MAX_RECENT_ATTEMPT_BYTES, MAX_SUMMARY_BYTES,
+    PLAN_HANDOFF_PATH_MARKER, PlanHandoff, PlanRole, ReviewedDiffContext, StageCommandSpec,
+    StageExecutionResult, StageExecutor, SystemdStageExecutor, build_clean_env_from_process,
+    build_systemd_stage_command, build_systemd_stage_command_with_env, check_token_budget,
+    normalize_cited_diff_path, truncate_utf8_bytes,
 };
 use crate::v2::store::{ContextPackSpec, StageAttemptRecord, TaskRecord, V2Store};
 use serde::{Deserialize, Serialize};
@@ -748,7 +749,7 @@ fn maybe_fallback_openaisol_to_geminiagy(
     executor: &mut dyn StageExecutor,
     stage: &str,
     route: &StageRoute,
-    prompt: &str,
+    spec: &StageCommandSpec,
     attempt_rec: &mut StageAttemptRecord,
     author_family: &mut Option<ModelFamily>,
     res: Result<StageExecutionResult, String>,
@@ -778,7 +779,8 @@ fn maybe_fallback_openaisol_to_geminiagy(
         stage,
         task.version
     );
-    let fb_spec = build_systemd_stage_command(task, &fb_attempt_id, &fb_route, prompt)?;
+    let mut fb_spec = build_systemd_stage_command(task, &fb_attempt_id, &fb_route, &spec.prompt)?;
+    fb_spec.plan_handoff = spec.plan_handoff.clone();
 
     if let Ok(ref r) = res {
         apply_stage_result_usage(task, attempt_rec, stage, r);
@@ -1211,6 +1213,7 @@ pub fn validate_plan_review_verdict(
     proposed: &ContextPackSpec,
     artifact: &str,
     worktree: &str,
+    plan_lines: usize,
 ) -> Result<ReviewVerdict, String> {
     // Reuse the strict schema/coverage/consistency validator with plan citation
     // ranges. PR reviews still use only actual changed hunks (ZACH-026).
@@ -1230,6 +1233,7 @@ pub fn validate_plan_review_verdict(
             normalize_cited_diff_path(file, worktree)?
         };
         if line < 1
+            || (virtual_plan && line > plan_lines)
             || (!virtual_plan
                 && !proposed.target_files.iter().any(|t| t.path == normalized)
                 && !task
@@ -1300,7 +1304,17 @@ fn bounded_prompt(header: String, sections: Vec<(String, String)>) -> String {
         .iter()
         .map(|(name, _)| name.encode_utf16().count() + 8)
         .sum();
-    let mut budget = MAX_WORKER_PROMPT_CHARS.saturating_sub(out.encode_utf16().count() + headings);
+    // Runtime expands the handoff marker to an absolute path in the attempt directory.
+    let handoff_reserve = if sections
+        .iter()
+        .any(|(_, body)| body.contains(PLAN_HANDOFF_PATH_MARKER))
+    {
+        512
+    } else {
+        0
+    };
+    let mut budget = MAX_WORKER_PROMPT_CHARS
+        .saturating_sub(out.encode_utf16().count() + headings + handoff_reserve);
     // Share spare capacity among sections; short schemas/findings remain complete.
     let mut caps = vec![0; sections.len()];
     for (i, (name, body)) in sections.iter().enumerate() {
@@ -1631,22 +1645,47 @@ pub fn build_plan_review_prompt(task: &TaskRecord, worktree_path: &str, plan: &s
     }
     bounded_prompt(
         format!(
-            "Review architectural plan for {} ({}) inside {}.\nDaemon mode: read-only; return JSON only; do not publish or call ws-task, git, or gh. Citations must use line >= 1 in plan, the candidate artifact, or existing/proposed repository files. APPROVED requires every AC PASS and no blocking findings.\n",
+            "Review architectural plan for {} ({}) inside {}.\nDaemon mode: read-only; return JSON only; do not publish or call ws-task, git, or gh. Cite the candidate with the virtual filename plan and an exact line number, or cite an existing/proposed repository file. APPROVED requires every AC PASS and no blocking findings.\n",
             task.task_id, task.title, worktree_path
         ),
         sections,
     )
 }
 
-pub(crate) fn task_with_full_approved_plan(
+fn approved_plan_prompt_input(
     task: &TaskRecord,
     executor: &dyn StageExecutor,
-) -> Result<TaskRecord, String> {
+) -> Result<(TaskRecord, Option<PlanHandoff>), String> {
     let mut prompt_task = task.clone();
-    if let Some(path) = &task.memory.approved_plan_artifact_path {
-        prompt_task.memory.approved_plan = Some(executor.read_plan_artifact(Path::new(path))?);
-    }
-    Ok(prompt_task)
+    let Some(path) = &task.memory.approved_plan_artifact_path else {
+        return Ok((prompt_task, None));
+    };
+    let path = Path::new(path);
+    let plan = executor.read_plan_artifact(path)?;
+    let handoff = PlanHandoff::new(task, path, PlanRole::Approved, plan.as_bytes())?;
+    handoff.verify_approval(task, executor)?;
+    prompt_task.memory.approved_plan = Some(handoff.prompt_reference());
+    Ok((prompt_task, Some(handoff)))
+}
+
+fn archive_plan_review(
+    executor: &mut dyn StageExecutor,
+    task: &TaskRecord,
+    review_attempt: &str,
+    handoff: &PlanHandoff,
+    verdict: &ReviewVerdict,
+) -> Result<(), String> {
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "task_id": task.task_id,
+        "plan_attempt_id": handoff.source_attempt,
+        "candidate_sha256": handoff.sha256,
+        "plan_base_sha": task.plan_base_sha,
+        "review_attempt_id": review_attempt,
+        "review": verdict,
+    });
+    let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    executor.persist_plan_review(task, review_attempt, &json)
 }
 
 pub fn build_impl_prompt(task: &TaskRecord, worktree_path: &str) -> String {
@@ -2955,9 +2994,11 @@ fn execute_pr_review_gate(
         task.task_id.to_ascii_lowercase(),
         task.version
     );
-    let prompt_task = task_with_full_approved_plan(&task, executor)?;
+    let (prompt_task, plan_handoff) = approved_plan_prompt_input(&task, executor)?;
     let rev_prompt = build_pr_review_prompt(&prompt_task, worktree_path, &diff_ctx);
-    let rev_spec = build_systemd_stage_command(&task, &rev_attempt_id, &rev_route, &rev_prompt)?;
+    let mut rev_spec =
+        build_systemd_stage_command(&task, &rev_attempt_id, &rev_route, &rev_prompt)?;
+    rev_spec.plan_handoff = plan_handoff;
 
     task.status = "PR Review".to_owned();
     task.current_stage = Some("pr-review".to_owned());
@@ -3277,10 +3318,11 @@ pub fn execute_xs_s_pipeline_with_executor_and_ws_task(
                 task.task_id.to_ascii_lowercase(),
                 task.version
             );
-            let prompt_task = task_with_full_approved_plan(&task, executor)?;
+            let (prompt_task, plan_handoff) = approved_plan_prompt_input(&task, executor)?;
             let impl_prompt = build_impl_prompt(&prompt_task, &worktree_path);
-            let impl_spec =
+            let mut impl_spec =
                 build_systemd_stage_command(&task, &impl_attempt_id, &impl_route, &impl_prompt)?;
+            impl_spec.plan_handoff = plan_handoff;
 
             task.status = "In Progress".to_owned();
             task.current_stage = Some("impl".to_owned());
@@ -3327,7 +3369,7 @@ pub fn execute_xs_s_pipeline_with_executor_and_ws_task(
                 executor,
                 "impl",
                 &impl_route,
-                &impl_prompt,
+                &impl_spec,
                 &mut attempt_rec,
                 &mut impl_author_family,
                 impl_res,
@@ -3799,7 +3841,7 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                 executor,
                 "plan",
                 &plan_route,
-                &plan_prompt,
+                &plan_spec,
                 &mut plan_rec,
                 &mut plan_author_family,
                 plan_res,
@@ -3844,12 +3886,13 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                     .or(plan_result.review_output.as_deref())
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| "plan stage returned no full stage_output".to_owned())?;
+                let proposed = extract_and_parse_context_pack_yaml(plan_text)
+                    .and_then(|p| merge_plan_context(&task, p))?;
+                let canonical = plan_with_context(plan_text, &proposed)?;
                 let artifact =
-                    executor.persist_plan_artifact(&task, &plan_rec.attempt_id, plan_text)?;
+                    executor.persist_plan_artifact(&task, &plan_rec.attempt_id, &canonical)?;
                 task.memory.candidate_plan_artifact_path =
                     Some(artifact.to_string_lossy().into_owned());
-                extract_and_parse_context_pack_yaml(plan_text)
-                    .and_then(|p| merge_plan_context(&task, p))?;
                 Ok::<(), String>(())
             })();
             if let Err(err) = prepared {
@@ -3924,13 +3967,19 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
             let candidate = executor.read_plan_artifact(Path::new(&candidate_path))?;
             let proposed = extract_and_parse_context_pack_yaml(&candidate)
                 .and_then(|pack| merge_plan_context(&task, pack))?;
-            let canonical_plan = plan_with_context(&candidate, &proposed)?;
+            let handoff = PlanHandoff::new(
+                &task,
+                Path::new(&candidate_path),
+                PlanRole::Candidate,
+                candidate.as_bytes(),
+            )?;
             let mut review_task = task.clone();
             review_task.context_pack = proposed.clone();
             let rev_prompt =
-                build_plan_review_prompt(&review_task, &worktree_path, &canonical_plan);
+                build_plan_review_prompt(&review_task, &worktree_path, &handoff.prompt_reference());
             let mut rev_spec =
                 build_systemd_stage_command(&task, &rev_attempt_id, &rev_route, &rev_prompt)?;
+            rev_spec.plan_handoff = Some(handoff.clone());
             rev_spec.output_schema_json = Some(review_verdict_json_schema_string());
 
             task.status = "Plan Review".to_owned();
@@ -4044,13 +4093,20 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                 .as_deref()
                 .or(rev_result.review_output.as_deref())
                 .unwrap_or(&rev_result.summary);
-            let verdict = match validate_plan_review_verdict(
-                raw_verdict,
-                &task,
-                &proposed,
-                &candidate_path,
-                &worktree_path,
-            ) {
+            let verdict = match (|| {
+                let current = executor.read_plan_artifact(Path::new(&candidate_path))?;
+                handoff.verify(&task, "plan-review", current.as_bytes())?;
+                let verdict = validate_plan_review_verdict(
+                    raw_verdict,
+                    &task,
+                    &proposed,
+                    &candidate_path,
+                    &worktree_path,
+                    candidate.lines().count(),
+                )?;
+                archive_plan_review(executor, &task, &rev_attempt_id, &handoff, &verdict)?;
+                Ok::<_, String>(verdict)
+            })() {
                 Ok(verdict) => verdict,
                 Err(err) => {
                     fail_stage_attempt(
@@ -4114,10 +4170,10 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
             }
             let artifact = executor.persist_plan_artifact(
                 &task,
-                &format!("approved-plan-{rev_attempt_id}"),
-                &canonical_plan,
+                &format!("{BOUND_APPROVED_PLAN_PREFIX}{rev_attempt_id}"),
+                &candidate,
             )?;
-            if let Err(err) = executor.publish_plan_stage(&task, &artifact, &canonical_plan) {
+            if let Err(err) = executor.publish_plan_stage(&task, &artifact, &candidate) {
                 fail_stage_attempt(
                     store,
                     &mut task,
@@ -4138,10 +4194,8 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
             }
             task.context_pack = proposed;
             task.required_stages = default_required_stages(&task.weight);
-            task.memory.approved_plan = Some(truncate_utf8_bytes(
-                &canonical_plan,
-                MAX_APPROVED_PLAN_BYTES,
-            ));
+            task.memory.approved_plan =
+                Some(truncate_utf8_bytes(&candidate, MAX_APPROVED_PLAN_BYTES));
             task.memory.approved_plan_artifact_path = Some(artifact.to_string_lossy().into_owned());
             task.memory.last_plan_review_findings = None;
             task.stages_completed.push("plan-review".to_owned());
@@ -4251,10 +4305,11 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                 task.task_id.to_ascii_lowercase(),
                 task.version
             );
-            let prompt_task = task_with_full_approved_plan(&task, executor)?;
+            let (prompt_task, plan_handoff) = approved_plan_prompt_input(&task, executor)?;
             let impl_prompt = build_impl_prompt(&prompt_task, &worktree_path);
-            let impl_spec =
+            let mut impl_spec =
                 build_systemd_stage_command(&task, &impl_attempt_id, &impl_route, &impl_prompt)?;
+            impl_spec.plan_handoff = plan_handoff;
 
             task.status = "In Progress".to_owned();
             task.current_stage = Some("impl".to_owned());
@@ -4313,12 +4368,13 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                         task.task_id.to_ascii_lowercase(),
                         task.version
                     );
-                    let fb_spec = build_systemd_stage_command(
+                    let mut fb_spec = build_systemd_stage_command(
                         &task,
                         &fb_attempt_id,
                         &fb_route,
                         &impl_prompt,
                     )?;
+                    fb_spec.plan_handoff = impl_spec.plan_handoff.clone();
                     impl_author_family = Some(fb_route.family);
                     impl_res = executor.execute_stage(&task, &fb_attempt_id, &fb_route, &fb_spec);
                 }
@@ -4329,7 +4385,7 @@ pub fn execute_m_l_pipeline_with_executor_and_ws_task(
                 executor,
                 "impl",
                 &impl_route,
-                &impl_prompt,
+                &impl_spec,
                 &mut attempt_rec,
                 &mut impl_author_family,
                 impl_res,
@@ -4659,28 +4715,42 @@ pub fn prepare_supervised_stage(
         .worktree_path
         .as_deref()
         .ok_or("missing governed worktree")?;
-    let prompt_task = task_with_full_approved_plan(task, &executor)?;
-    let prompt = match stage {
-        "plan" => build_plan_prompt(task, worktree),
+    let (prompt, plan_handoff) = match stage {
+        "plan" => (build_plan_prompt(task, worktree), None),
         "plan-review" => {
             let path = task
                 .memory
                 .candidate_plan_artifact_path
                 .as_deref()
                 .ok_or("missing candidate plan")?;
-            let plan = executor.read_plan_artifact(Path::new(path))?;
+            let path = Path::new(path);
+            let plan = executor.read_plan_artifact(path)?;
             let proposed = merge_plan_context(task, extract_and_parse_context_pack_yaml(&plan)?)?;
-            build_plan_review_prompt(task, worktree, &plan_with_context(&plan, &proposed)?)
+            let handoff = PlanHandoff::new(task, path, PlanRole::Candidate, plan.as_bytes())?;
+            let mut review_task = task.clone();
+            review_task.context_pack = proposed;
+            (
+                build_plan_review_prompt(&review_task, worktree, &handoff.prompt_reference()),
+                Some(handoff),
+            )
         }
-        "impl" => build_impl_prompt(&prompt_task, worktree),
+        "impl" => {
+            let (prompt_task, handoff) = approved_plan_prompt_input(task, &executor)?;
+            (build_impl_prompt(&prompt_task, worktree), handoff)
+        }
         "pr-review" => {
             let sha = task.reviewed_sha.as_deref().ok_or("missing reviewed sha")?;
             let diff = executor.collect_reviewed_diff(task, worktree, sha)?;
-            build_pr_review_prompt(&prompt_task, worktree, &diff)
+            let (prompt_task, handoff) = approved_plan_prompt_input(task, &executor)?;
+            (
+                build_pr_review_prompt(&prompt_task, worktree, &diff),
+                handoff,
+            )
         }
         _ => return Err("cannot dispatch human stage".into()),
     };
-    let spec = build_systemd_stage_command(task, attempt_id, &route, &prompt)?;
+    let mut spec = build_systemd_stage_command(task, attempt_id, &route, &prompt)?;
+    spec.plan_handoff = plan_handoff;
     crate::v2::runner::prepare_detached_launch(state_dir, task, attempt_id, &route, spec)
 }
 
@@ -4767,6 +4837,9 @@ pub fn run_supervised_pipeline_step(
     operation: &str,
     semaphore: &crate::v2::scheduler::HeavyCheckSemaphore,
 ) -> Result<PipelineStepResult, String> {
+    if task.task_id != attempt.task_id {
+        return Err("pipeline attempt does not belong to the task".to_owned());
+    }
     let mut executor = SystemdStageExecutor::with_state_dir(state_dir);
     let worktree = task.worktree_path.clone().ok_or("missing worktree")?;
     let dir = state_dir.join("attempts").join(&attempt.attempt_id);
@@ -4804,12 +4877,12 @@ pub fn run_supervised_pipeline_step(
                     "PUBLISH"
                 }
                 "plan-review" => {
-                    let path = task
-                        .memory
-                        .candidate_plan_artifact_path
-                        .as_deref()
-                        .ok_or("missing candidate")?;
-                    let plan = executor.read_plan_artifact(Path::new(path))?;
+                    let (handoff, plan) = crate::v2::runner::verified_plan_handoff(
+                        state_dir,
+                        &task,
+                        &attempt.attempt_id,
+                        &attempt.stage,
+                    )?;
                     let proposed =
                         merge_plan_context(&task, extract_and_parse_context_pack_yaml(&plan)?)?;
                     let raw = result
@@ -4817,13 +4890,25 @@ pub fn run_supervised_pipeline_step(
                         .as_deref()
                         .or(result.stage_output.as_deref())
                         .ok_or("missing review verdict JSON")?;
-                    let review =
-                        validate_plan_review_verdict(raw, &task, &proposed, path, &worktree)?;
+                    let review = validate_plan_review_verdict(
+                        raw,
+                        &task,
+                        &proposed,
+                        "plan",
+                        &worktree,
+                        plan.lines().count(),
+                    )?;
+                    archive_plan_review(
+                        &mut executor,
+                        &task,
+                        &attempt.attempt_id,
+                        &handoff,
+                        &review,
+                    )?;
                     if review.verdict == "APPROVED" {
-                        let plan = plan_with_context(&plan, &proposed)?;
                         let path = executor.persist_plan_artifact(
                             &task,
-                            &format!("{}-approved", attempt.attempt_id),
+                            &format!("{BOUND_APPROVED_PLAN_PREFIX}{}", attempt.attempt_id),
                             &plan,
                         )?;
                         task.memory.approved_plan =
@@ -4843,6 +4928,14 @@ pub fn run_supervised_pipeline_step(
                     "PUBLISH"
                 }
                 "pr-review" => {
+                    if task.memory.approved_plan_artifact_path.is_some() {
+                        crate::v2::runner::verified_plan_handoff(
+                            state_dir,
+                            &task,
+                            &attempt.attempt_id,
+                            &attempt.stage,
+                        )?;
+                    }
                     let sha = task.reviewed_sha.as_deref().ok_or("missing reviewed sha")?;
                     let diff = executor.collect_reviewed_diff(&task, &worktree, sha)?;
                     let ids = task
@@ -4869,6 +4962,19 @@ pub fn run_supervised_pipeline_step(
                     "PUBLISH"
                 }
                 "impl" => {
+                    // A suspended implementation resumes validation of a completed worker
+                    // attempt. Its plan was approved afterward, so there is no new worker input.
+                    if task.memory.approved_plan_artifact_path.is_some()
+                        && task.memory.suspended_impl_attempt_id.as_deref()
+                            != Some(attempt.attempt_id.as_str())
+                    {
+                        crate::v2::runner::verified_plan_handoff(
+                            state_dir,
+                            &task,
+                            &attempt.attempt_id,
+                            &attempt.stage,
+                        )?;
+                    }
                     validate_impl_execution_result(&result)?;
                     if let Some(snapshot_sha) = task.memory.suspended_impl_snapshot_sha.take() {
                         crate::v2::runner::restore_suspended_impl_snapshot(
@@ -5203,8 +5309,15 @@ mod tests {
         let pack = task.context_pack.clone();
         for file in ["plan:1", "/virtual/candidate.md:5", "src/v2/router.rs:500"] {
             let verdict = approved_verdict_json("AC-1", file);
-            validate_plan_review_verdict(&verdict, &task, &pack, "/virtual/candidate.md", "/wt")
-                .unwrap();
+            validate_plan_review_verdict(
+                &verdict,
+                &task,
+                &pack,
+                "/virtual/candidate.md",
+                "/wt",
+                10,
+            )
+            .unwrap();
         }
         let original: serde_json::Value =
             serde_json::from_str(&approved_verdict_json("AC-1", "plan:1")).unwrap();
@@ -5227,13 +5340,14 @@ mod tests {
                     &task,
                     &pack,
                     "/virtual/candidate.md",
-                    "/wt"
+                    "/wt",
+                    10
                 )
                 .is_err()
             );
         }
         assert!(
-            validate_plan_review_verdict("APPROVED", &task, &pack, "candidate", "/wt").is_err()
+            validate_plan_review_verdict("APPROVED", &task, &pack, "candidate", "/wt", 10).is_err()
         );
     }
 
@@ -5279,8 +5393,11 @@ mod tests {
             mock.executed_routes[1].family
         );
         assert_eq!(mock.published_plans.len(), 1);
-        assert!(mock.plan_artifacts.values().any(|p| p == &candidate));
         let (path, published) = &mock.published_plans[0];
+        let handoff = mock.executed_specs[1].plan_handoff.as_ref().unwrap();
+        assert_eq!(published, &mock.plan_artifacts[&handoff.source]);
+        assert_eq!(handoff.sha256, crate::sha256_hex(published.as_bytes()));
+        assert!(published.contains("Thread all stages."));
         assert_eq!(
             paused.memory.approved_plan_artifact_path.as_deref(),
             path.to_str()
@@ -5337,8 +5454,11 @@ mod tests {
             Some("human-merge-approval")
         );
         assert_eq!(mock.published_plans.len(), 1);
-        assert!(mock.executed_specs[2].prompt.contains("Thread all stages."));
-        assert!(mock.executed_specs[3].prompt.contains("Thread all stages."));
+        for spec in &mock.executed_specs[2..] {
+            assert!(spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
+            let handoff = spec.plan_handoff.as_ref().unwrap();
+            assert!(mock.plan_artifacts[&handoff.source].contains("Thread all stages."));
+        }
     }
 
     #[test]
@@ -5407,7 +5527,7 @@ mod tests {
         let approved_plan = format!(
             "{}\n{}\nlate step: test the full artifact",
             plan_fixture("M"),
-            "padding ".repeat(400)
+            "plan 🦀 ".repeat(6000)
         );
         let mut implementation = plan_result("implementation".to_owned());
         implementation.diff_files = vec![DiffFileEntry {
@@ -5443,13 +5563,94 @@ mod tests {
         let excerpt = done.memory.approved_plan.as_ref().unwrap();
         assert!(excerpt.len() <= MAX_APPROVED_PLAN_BYTES);
         assert!(!excerpt.contains("late step: test the full artifact"));
-        for index in [4, 5] {
-            assert!(
-                mock.executed_specs[index]
-                    .prompt
-                    .contains("late step: test the full artifact")
-            );
+        assert_eq!(mock.plan_review_artifacts.len(), 2);
+        for (review_index, verdict) in [(1, "CHANGES_REQUESTED"), (3, "APPROVED")] {
+            let spec = &mock.executed_specs[review_index];
+            let handoff = spec.plan_handoff.as_ref().unwrap();
+            let bytes = mock.plan_artifacts[&handoff.source].as_bytes();
+            assert_eq!(handoff.role, PlanRole::Candidate);
+            assert_eq!(handoff.sha256, crate::sha256_hex(bytes));
+            assert!(spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
+            assert!(!spec.prompt.contains("late step: test the full artifact"));
+            assert!(spec.prompt.encode_utf16().count() <= MAX_WORKER_PROMPT_CHARS);
+            let receipt = mock
+                .plan_review_artifacts
+                .values()
+                .find_map(|raw| {
+                    let receipt: serde_json::Value = serde_json::from_str(raw).unwrap();
+                    (receipt["review"]["verdict"] == verdict).then_some(receipt)
+                })
+                .unwrap();
+            assert_eq!(receipt["candidate_sha256"], handoff.sha256);
+            assert_eq!(receipt["plan_attempt_id"], handoff.source_attempt);
         }
+        for index in [4, 5] {
+            let spec = &mock.executed_specs[index];
+            let handoff = spec.plan_handoff.as_ref().unwrap();
+            assert_eq!(handoff.role, PlanRole::Approved);
+            assert_eq!(
+                handoff.sha256,
+                mock.executed_specs[3].plan_handoff.as_ref().unwrap().sha256
+            );
+            assert!(
+                mock.plan_artifacts[&handoff.source].contains("late step: test the full artifact")
+            );
+            assert!(spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
+            assert!(!spec.prompt.contains("late step: test the full artifact"));
+        }
+    }
+
+    #[test]
+    fn plan_handoff_requires_bound_approval_before_dispatch() {
+        let mut task = sample_plan_task("ZACH-094");
+        let mut executor = MockStageExecutor::default();
+        let review_id = "zach-094-plan-review-1";
+        let plan = plan_fixture("M");
+        let path = executor
+            .persist_plan_artifact(
+                &task,
+                &format!("{BOUND_APPROVED_PLAN_PREFIX}{review_id}"),
+                &plan,
+            )
+            .unwrap();
+        task.memory.approved_plan_artifact_path = Some(path.to_string_lossy().into_owned());
+        assert!(approved_plan_prompt_input(&task, &executor).is_err());
+        let candidate = executor
+            .persist_plan_artifact(&task, "zach-094-plan-1", &plan)
+            .unwrap();
+        let handoff =
+            PlanHandoff::new(&task, &candidate, PlanRole::Candidate, plan.as_bytes()).unwrap();
+        let verdict = serde_json::from_str(&approved_verdict_json("AC-1", "plan:1")).unwrap();
+        archive_plan_review(&mut executor, &task, review_id, &handoff, &verdict).unwrap();
+        assert!(approved_plan_prompt_input(&task, &executor).is_ok());
+        executor
+            .plan_artifacts
+            .get_mut(&path)
+            .unwrap()
+            .push_str("\nmodified later");
+        let error = approved_plan_prompt_input(&task, &executor).unwrap_err();
+        assert!(
+            error.contains("does not match its review receipt"),
+            "{error}"
+        );
+
+        let old = executor
+            .persist_plan_artifact(&task, "zach-094-plan-review-old-approved", &plan)
+            .unwrap();
+        task.memory.approved_plan_artifact_path = Some(old.to_string_lossy().into_owned());
+        assert!(
+            approved_plan_prompt_input(&task, &executor)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        task.memory.approved_plan_artifact_path = None;
+        assert!(
+            approved_plan_prompt_input(&task, &executor)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
 
     #[test]
@@ -5551,13 +5752,17 @@ mod tests {
         task.stages_completed.push("plan".to_owned());
         let mut mock = MockStageExecutor::default();
         let candidate = mock
-            .persist_plan_artifact(&task, "old-attempt", &plan_fixture("M"))
+            .persist_plan_artifact(
+                &task,
+                "zach-027-resume-plan-old-attempt",
+                &plan_fixture("M"),
+            )
             .unwrap();
         task.memory.candidate_plan_artifact_path = Some(candidate.to_string_lossy().into_owned());
         store.upsert_task(&task).unwrap();
         store
             .record_stage_attempt(&StageAttemptRecord {
-                attempt_id: "old-attempt".to_owned(),
+                attempt_id: "zach-027-resume-plan-old-attempt".to_owned(),
                 task_id: task.task_id.clone(),
                 stage: "plan".to_owned(),
                 model: "gemini-4-argon-high".to_owned(),
@@ -5598,9 +5803,10 @@ mod tests {
         assert!(error.contains("publication unavailable"));
         assert_eq!(mock.executed_routes[0].family, ModelFamily::OpenAiSol);
         assert_eq!(mock.executed_specs.len(), 1);
+        let spec = &mock.executed_specs[0];
+        assert!(spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
         assert!(
-            mock.executed_specs[0]
-                .prompt
+            mock.plan_artifacts[&spec.plan_handoff.as_ref().unwrap().source]
                 .contains("Step 1: update router")
         );
         let saved = store.get_task(&task.task_id).unwrap().unwrap();
@@ -7101,9 +7307,10 @@ print(json.dumps({
         let saved_plan = m_done.memory.approved_plan.as_deref().unwrap();
         assert!(saved_plan.contains("Step 1: update router"));
         assert!(saved_plan.len() <= MAX_APPROVED_PLAN_BYTES);
+        let spec = &m_mock.executed_specs[3];
+        assert!(spec.prompt.contains(PLAN_HANDOFF_PATH_MARKER));
         assert!(
-            m_mock.executed_specs[3]
-                .prompt
+            m_mock.plan_artifacts[&spec.plan_handoff.as_ref().unwrap().source]
                 .contains("Step 1: update router")
         );
         assert!(
