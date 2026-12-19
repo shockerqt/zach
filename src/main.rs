@@ -2032,6 +2032,29 @@ fn run_v2_attach(args: &[String]) {
     }
 }
 
+enum EmitOutcome {
+    Written,
+    BrokenPipe,
+    Failed,
+}
+
+fn emit_event_line<W: std::io::Write>(out: &mut W, line: &str) -> EmitOutcome {
+    match writeln!(out, "{line}") {
+        Ok(()) => EmitOutcome::Written,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => EmitOutcome::BrokenPipe,
+        Err(error) => {
+            eprintln!("failed to write event: {error}");
+            EmitOutcome::Failed
+        }
+    }
+}
+
+fn write_event_line(line: &str) -> EmitOutcome {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    emit_event_line(&mut out, line)
+}
+
 fn run_v2_events(args: &[String]) {
     let group = flag_value(args, "--group");
     let since_seq = flag_value(args, "--since-seq").and_then(|v| v.parse::<i64>().ok());
@@ -2066,7 +2089,11 @@ fn run_v2_events(args: &[String]) {
         let reader = BufReader::new(stream);
         for line_result in reader.lines() {
             match line_result {
-                Ok(line) => println!("{line}"),
+                Ok(line) => match write_event_line(&line) {
+                    EmitOutcome::Written => {}
+                    EmitOutcome::BrokenPipe => return,
+                    EmitOutcome::Failed => std::process::exit(1),
+                },
                 Err(error) => {
                     eprintln!("connection closed: {error}");
                     break;
@@ -2083,7 +2110,12 @@ fn run_v2_events(args: &[String]) {
             });
 
         for event in &events {
-            println!("{}", serde_json::to_string(event).unwrap_or_default());
+            let line = serde_json::to_string(event).unwrap_or_default();
+            match write_event_line(&line) {
+                EmitOutcome::Written => {}
+                EmitOutcome::BrokenPipe => return,
+                EmitOutcome::Failed => std::process::exit(1),
+            }
         }
     }
 }
@@ -2143,6 +2175,33 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BrokenPipeWriter;
+    impl std::io::Write for BrokenPipeWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed pipe",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn event_output_stops_cleanly_on_broken_pipe() {
+        assert!(matches!(
+            emit_event_line(&mut BrokenPipeWriter, "{}"),
+            EmitOutcome::BrokenPipe
+        ));
+        let mut ok = Vec::new();
+        assert!(matches!(
+            emit_event_line(&mut ok, "{\"seq\":1}"),
+            EmitOutcome::Written
+        ));
+        assert_eq!(ok, b"{\"seq\":1}\n");
+    }
 
     struct OfflineTestDir(PathBuf);
     impl OfflineTestDir {
